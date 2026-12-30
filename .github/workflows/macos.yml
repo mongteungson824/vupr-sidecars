@@ -1,0 +1,116 @@
+name: macos sidecars
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/macos.yml
+
+concurrency:
+  group: macos-sidecars
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: OmniVoice master
+        uses: actions/checkout@v4
+        with:
+          repository: ServeurpersoCom/omnivoice.cpp
+          ref: master
+          path: src/omnivoice.cpp
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: espeak-ng master
+        uses: actions/checkout@v4
+        with:
+          repository: espeak-ng/espeak-ng
+          ref: master
+          path: src/espeak-ng
+          fetch-depth: 1
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          TRIPLE=aarch64-apple-darwin
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST"
+          JOBS="$(sysctl -n hw.ncpu)"
+
+          check_links() {
+            local bin="$1" bad
+            bad="$(otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/)' || true)"
+            if [[ -n "$bad" ]]; then
+              echo "$bin links non-system libraries:" >&2
+              echo "$bad" >&2
+              exit 1
+            fi
+          }
+
+          cmake -S src/omnivoice.cpp -B build/omnivoice \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_BACKEND_DL=OFF \
+            -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          cmake --build build/omnivoice --config Release --target omnivoice-tts omnivoice-codec -j "$JOBS"
+          for exe in omnivoice-tts omnivoice-codec; do
+            cp "build/omnivoice/$exe" "$DIST/$exe-$TRIPLE"
+            check_links "$DIST/$exe-$TRIPLE"
+          done
+          cp src/omnivoice.cpp/LICENSE "$DIST/LICENSE-omnivoice.cpp"
+
+          for kind in static shared; do
+            shared=OFF
+            [[ $kind == shared ]] && shared=ON
+            cmake -S src/espeak-ng -B "build/espeak-$kind" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+              -DBUILD_SHARED_LIBS=$shared -DENABLE_TESTS=OFF -DCOMPILE_INTONATIONS=ON \
+              -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/espeak-$kind"
+            cmake --build "build/espeak-$kind"
+            cmake --install "build/espeak-$kind"
+          done
+          cp "$RUNNER_TEMP/espeak-static/bin/espeak-ng" "$DIST/espeak-ng-$TRIPLE"
+          check_links "$DIST/espeak-ng-$TRIPLE"
+          lib="$(find "$RUNNER_TEMP/espeak-shared/lib" -name 'libespeak-ng*.dylib' -type f | head -n 1)"
+          cp "$lib" "$DIST/libespeak-ng-$TRIPLE.dylib"
+          chmod u+w "$DIST/libespeak-ng-$TRIPLE.dylib"
+          install_name_tool -id "@loader_path/libespeak-ng.dylib" "$DIST/libespeak-ng-$TRIPLE.dylib"
+          bad="$(otool -L "$DIST/libespeak-ng-$TRIPLE.dylib" | tail -n +3 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/)' || true)"
+          if [[ -n "$bad" ]]; then
+            echo "libespeak-ng links non-system libraries: $bad" >&2
+            exit 1
+          fi
+          nm -gU "$DIST/libespeak-ng-$TRIPLE.dylib" | grep -q '_espeak_TextToPhonemesWithTerminator$'
+          cp src/espeak-ng/COPYING "$DIST/LICENSE-espeak-ng"
+          data="$RUNNER_TEMP/espeak-data"
+          rm -rf "$data" && mkdir -p "$data"
+          cp -R "$RUNNER_TEMP/espeak-shared/share/espeak-ng-data/." "$data/"
+          tar -C "$data" -cf "$DIST/espeak-ng-data.tar" .
+          probe="$RUNNER_TEMP/espeak-probe"
+          rm -rf "$probe" && mkdir -p "$probe/espeak-ng-data"
+          tar -C "$probe/espeak-ng-data" -xf "$DIST/espeak-ng-data.tar"
+          "$DIST/espeak-ng-$TRIPLE" --path "$probe" -v vi --ipa -q -- "ma mà má" | grep -q .
+
+          (cd "$DIST" && shasum -a 256 -- *-"$TRIPLE" *-"$TRIPLE".dylib espeak-ng-data.tar > SHA256SUMS)
+          echo "OV=$(git -C src/omnivoice.cpp rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "ES=$(git -C src/espeak-ng rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "DIST=$DIST" >> "$GITHUB_ENV"
+          cat "$DIST/SHA256SUMS"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="macos-$(date -u +%Y.%m.%d)-${OV:0:7}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest \
+            --title "macOS arm64 ${OV:0:7} / espeak ${ES:0:7}" \
+            --notes "$(printf 'omnivoice.cpp %s\nespeak-ng %s\n' "$OV" "$ES")" \
+            "$DIST"/*
