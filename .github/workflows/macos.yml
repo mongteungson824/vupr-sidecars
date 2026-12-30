@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 90
     steps:
       - name: OmniVoice master
@@ -72,6 +72,7 @@ jobs:
             cmake -S src/espeak-ng -B "build/espeak-$kind" -G Ninja \
               -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
               -DBUILD_SHARED_LIBS=$shared -DENABLE_TESTS=OFF -DCOMPILE_INTONATIONS=ON \
+              -DUSE_ASYNC=OFF -DUSE_LIBSONIC=OFF -DUSE_MBROLA=OFF -DUSE_LIBPCAUDIO=OFF \
               -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/espeak-$kind"
             cmake --build "build/espeak-$kind"
             cmake --install "build/espeak-$kind"
@@ -110,6 +111,10 @@ jobs:
         run: |
           set -euo pipefail
           tag="macos-$(date -u +%Y.%m.%d)-${OV:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+            exit 0
+          fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest \
             --title "macOS arm64 ${OV:0:7} / espeak ${ES:0:7}" \
             --notes "$(printf 'omnivoice.cpp %s\nespeak-ng %s\n' "$OV" "$ES")" \
