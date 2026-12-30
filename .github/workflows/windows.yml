@@ -1,0 +1,259 @@
+name: windows sidecars
+
+# x86_64-pc-windows-msvc OmniVoice (CUDA + CPU DLLs) and espeak-ng from current
+# master. A rebuild is a new tag. The app pins every asset sha256.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows.yml
+
+concurrency:
+  group: windows-sidecars
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TRIPLE: x86_64-pc-windows-msvc
+  CUDA_VERSION: "12.9.1"
+
+jobs:
+  espeak:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      rev: ${{ steps.rev.outputs.rev }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: espeak-ng/espeak-ng
+          ref: master
+          path: espeak-ng
+          fetch-depth: 1
+          persist-credentials: false
+
+      - id: rev
+        shell: bash
+        run: echo "rev=$(git -C espeak-ng rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build static CLI, shared DLL, and data
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$PWD/espeak-ng"
+          for kind in static shared; do
+            shared=OFF
+            [ "$kind" = shared ] && shared=ON
+            cmake -S "$src" -B "b-$kind" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=$shared -DCMAKE_INSTALL_PREFIX="$PWD/i-$kind" \
+              -DENABLE_TESTS=OFF -DCOMPILE_INTONATIONS=ON \
+              -DUSE_ASYNC=OFF -DUSE_LIBSONIC=OFF -DUSE_MBROLA=OFF -DUSE_LIBPCAUDIO=OFF
+            cmake --build "b-$kind"
+            cmake --install "b-$kind"
+          done
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out vcrt
+          cp "$(find i-static -name espeak-ng.exe | head -1)" "out/espeak-ng-$TRIPLE.exe"
+          dll="$(find i-shared -iname '*espeak-ng*.dll' | head -1)"
+          [ -n "$dll" ] || { echo "no espeak-ng DLL"; exit 1; }
+          cp "$dll" "out/libespeak-ng-$TRIPLE.dll"
+          dumpbin -nologo -exports "out/libespeak-ng-$TRIPLE.dll" | tee exports.txt
+          grep -q 'espeak_TextToPhonemesWithTerminator' exports.txt
+          cp espeak-ng/COPYING out/LICENSE-espeak-ng
+          data="$RUNNER_TEMP/espeak-data"
+          rm -rf "$data"
+          mkdir -p "$data"
+          srcdata="$(find i-shared -type d -name espeak-ng-data | head -1)"
+          [ -n "$srcdata" ] || { echo "no espeak-ng-data"; exit 1; }
+          cp -R "$srcdata/." "$data/"
+          tar -C "$data" -cf out/espeak-ng-data.tar .
+          crt="$(ls -d "$(cygpath -u "$VCToolsRedistDir")"/x64/Microsoft.VC14*.CRT | head -1)"
+          for d in msvcp140 vcruntime140 vcruntime140_1; do
+            cp "$crt/$d.dll" "vcrt/$d-$TRIPLE.dll"
+          done
+          ls -l out vcrt
+
+      - name: Smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$(cygpath -u "$RUNNER_TEMP")/probe"
+          mkdir -p "$probe/bin" "$probe/espeak-ng-data"
+          tar -C "$probe/espeak-ng-data" -xf out/espeak-ng-data.tar
+          for f in out/*-"$TRIPLE".* vcrt/*-"$TRIPLE".*; do
+            b="$(basename "$f")"
+            cp "$f" "$probe/bin/${b/-$TRIPLE/}"
+          done
+          printf '%s' 'ma mà mả mã má' > in.txt
+          "$probe/bin/espeak-ng.exe" --path "$(cygpath -w "$probe")" -q --ipa -v vi -f in.txt | tee ipa.txt
+          grep -q 'ː' ipa.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-espeak
+          path: |
+            out/*
+            vcrt/*
+          if-no-files-found: error
+
+  omnivoice:
+    # windows-latest ships a newer MSVC than CUDA 12.9's nvcc accepts.
+    runs-on: windows-2022
+    timeout-minutes: 300
+    outputs:
+      rev: ${{ steps.rev.outputs.rev }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ServeurpersoCom/omnivoice.cpp
+          ref: master
+          submodules: recursive
+          path: omnivoice
+          fetch-depth: 1
+          persist-credentials: false
+
+      - id: rev
+        shell: bash
+        run: echo "rev=$(git -C omnivoice rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: CUDA 12.9.1 (nvcc, cudart, cublas, cccl)
+        shell: pwsh
+        run: |
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $parts = @(
+            @('cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip', '227b109663b5e57d2718bcabb24a4ba0d9d4e52d958e327dc476f7c28691be85'),
+            @('cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip', '179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8'),
+            @('libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip', 'd534d98b0b453a98914dbf3adf47d7e84b55037abf02f87466439e1dcef581ed'),
+            @('cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip', '17aaa7c6b8f94a417d8f3261780b7e34b9cbdfab7513bce86768623b06aa28b5')
+          )
+          $root = Join-Path $env:RUNNER_TEMP 'cuda'
+          $x = Join-Path $env:RUNNER_TEMP 'cuda-x'
+          New-Item -ItemType Directory -Force $root, $x | Out-Null
+          foreach ($p in $parts) {
+            $zip = Join-Path $env:RUNNER_TEMP (Split-Path $p[0] -Leaf)
+            curl.exe -sSfL -o $zip "$base/$($p[0])"
+            if ($LASTEXITCODE -ne 0) { throw "download failed: $($p[0])" }
+            $h = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+            if ($h -ne $p[1]) { throw "sha256 mismatch for $($p[0]): $h" }
+            tar.exe -xf $zip -C $x
+            if ($LASTEXITCODE -ne 0) { throw "unzip failed: $zip" }
+            Remove-Item $zip
+          }
+          foreach ($d in Get-ChildItem $x -Directory) {
+            robocopy $d.FullName $root /E /MOVE /NFL /NDL /NJH /NJS | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($d.Name)" }
+          }
+          "CUDA_PATH=$root" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$root\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $global:LASTEXITCODE = 0
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          nvcc --version
+          cmake -S omnivoice -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF `
+            -DGGML_CUDA=ON "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" "-DCUDAToolkit_ROOT=$env:CUDA_PATH" `
+            "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out cuda
+          for exe in omnivoice-tts omnivoice-codec; do
+            cp "build/$exe.exe" "out/$exe-$TRIPLE.exe"
+          done
+          for dll in build/*.dll; do
+            cp "$dll" "out/$(basename "$dll" .dll)-$TRIPLE.dll"
+          done
+          cp omnivoice/LICENSE out/LICENSE-omnivoice.cpp
+          cudabin="$(cygpath -u "$CUDA_PATH")/bin"
+          want="$(MSYS_NO_PATHCONV=1 dumpbin /nologo /dependents build/ggml-cuda.dll | grep -oE 'cu[A-Za-z0-9]+64_[0-9]+\.dll' || true)"
+          [ -n "$want" ] || { echo "ggml-cuda.dll names no CUDA runtime DLL"; exit 1; }
+          for d in $want; do
+            extra="$(MSYS_NO_PATHCONV=1 dumpbin /nologo /dependents "$(cygpath -w "$cudabin/$d")" | grep -oE 'cu[A-Za-z0-9]+64_[0-9]+\.dll' || true)"
+            want="$want $extra"
+          done
+          for d in $(printf '%s\n' $want | sort -u); do
+            cp "$cudabin/$d" "cuda/$(basename "$d" .dll)-$TRIPLE.dll"
+          done
+          cp "$(cygpath -u "$CUDA_PATH")/LICENSE" cuda/LICENSE-cuda-redist.txt
+          ls -l out cuda
+
+      - name: Smoke without CUDA on PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$RUNNER_TEMP/ov"
+          mkdir -p "$probe"
+          for f in out/*-"$TRIPLE".*; do
+            b="$(basename "$f")"
+            cp "$f" "$probe/${b/-$TRIPLE/}"
+          done
+          PATH="$(echo "$PATH" | tr ':' '\n' | grep -vi cuda | paste -sd: -)"
+          for exe in omnivoice-tts omnivoice-codec; do
+            "$probe/$exe.exe" --help > "help-$exe.txt" 2>&1 || true
+            grep -qi usage "help-$exe.txt" || { echo "$exe --help printed no usage"; cat "help-$exe.txt"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-omnivoice
+          path: |
+            out/*
+            cuda/*
+          if-no-files-found: error
+          compression-level: 1
+
+  release:
+    needs: [espeak, omnivoice]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: win-*
+          path: assets
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OV: ${{ needs.omnivoice.outputs.rev }}
+          ES: ${{ needs.espeak.outputs.rev }}
+        run: |
+          set -euo pipefail
+          cd assets
+          tag="windows-$(date -u +%Y.%m.%d)-${OV:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+            exit 0
+          fi
+          sha256sum -- *-"$TRIPLE".* espeak-ng-data.tar > SHA256SUMS-windows
+          cat SHA256SUMS-windows
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --title "Windows x64 ${OV:0:7} / espeak ${ES:0:7}" \
+            --notes "$(printf 'omnivoice.cpp %s\nespeak-ng %s\ncuda %s\n' "$OV" "$ES" "$CUDA_VERSION")" \
+            ./*
