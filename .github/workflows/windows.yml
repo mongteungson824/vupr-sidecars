@@ -5,10 +5,6 @@ name: windows sidecars
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/windows.yml
 
 concurrency:
   group: windows-sidecars
@@ -246,7 +242,9 @@ jobs:
           ES: ${{ needs.espeak.outputs.rev }}
         run: |
           set -euo pipefail
-          cd assets
+          mkdir -p flat
+          find assets -type f -exec cp -n {} flat/ \;
+          cd flat
           tag="windows-$(date -u +%Y.%m.%d)-${OV:0:7}"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release $tag already exists"

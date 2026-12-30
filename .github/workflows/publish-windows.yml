@@ -1,0 +1,59 @@
+name: publish windows artifacts
+
+# Publishes the already-built Windows artifacts from run 52735935054.
+# That run compiled OmniVoice and espeak-ng, then failed only while
+# looking for the files in the wrong directory.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-windows.yml
+
+permissions:
+  actions: read
+  contents: write
+
+env:
+  TRIPLE: x86_64-pc-windows-msvc
+  SOURCE_RUN: "52735935054"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-omnivoice
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+          path: assets/omnivoice
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-espeak
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+          path: assets/espeak
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p flat
+          find assets -type f -exec cp -n {} flat/ \;
+          cd flat
+          tag="windows-2026.12.30-c860954"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+            exit 0
+          fi
+          sha256sum -- *-"$TRIPLE".* espeak-ng-data.tar > SHA256SUMS-windows
+          cat SHA256SUMS-windows
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --title "Windows x64 c860954 / espeak dd0b123" \
+            --notes "$(printf '%s\n' 'omnivoice.cpp c86095415d1b5d7983f8892799e0992a9dbce5e9' 'espeak-ng dd0b123d39750baf8935893ee0b63220ddaa4abb' 'cuda 12.9.1')" \
+            ./*
