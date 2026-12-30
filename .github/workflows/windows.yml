@@ -140,7 +140,8 @@ jobs:
             @('cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip', '227b109663b5e57d2718bcabb24a4ba0d9d4e52d958e327dc476f7c28691be85'),
             @('cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip', '179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8'),
             @('libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip', 'd534d98b0b453a98914dbf3adf47d7e84b55037abf02f87466439e1dcef581ed'),
-            @('cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip', '17aaa7c6b8f94a417d8f3261780b7e34b9cbdfab7513bce86768623b06aa28b5')
+            @('cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip', '17aaa7c6b8f94a417d8f3261780b7e34b9cbdfab7513bce86768623b06aa28b5'),
+            @('cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.9.79-archive.zip', '1894b70c5487a739c740929263fa3fbca80e53790647abc02b74eac024b97be8')
           )
           $root = Join-Path $env:RUNNER_TEMP 'cuda'
           $x = Join-Path $env:RUNNER_TEMP 'cuda-x'
